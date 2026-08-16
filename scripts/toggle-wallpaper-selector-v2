@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+
+WALL_CONFIG="$HOME/.config/quickshell/hyprquickpaper-v2"
+
+if quickshell ipc -p "$WALL_CONFIG" call selector-v2 toggle >/dev/null 2>&1; then
+    exit 0
+fi
+
+nohup quickshell -p "$WALL_CONFIG" >/dev/null 2>&1 & disown

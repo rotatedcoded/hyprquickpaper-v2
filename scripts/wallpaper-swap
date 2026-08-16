@@ -1,0 +1,219 @@
+#!/bin/bash
+
+set -u
+
+NEW="$1"
+
+CACHE="$HOME/.cache"
+SOCKET="/tmp/mpvpaper.sock"
+
+TRANSITION_DURATION="0.8"
+TRANSITION_FPS="60"
+
+CURRENT="$CACHE/current-wallpaper-path"
+MODE_FILE="$CACHE/wallpaper-mode"
+
+NEW_FRAME="$CACHE/new-live-frame.jpg"
+
+CAELESTIA_STATE="$HOME/.local/state/caelestia/wallpaper"
+
+mkdir -p "$CACHE"
+mkdir -p "$CAELESTIA_STATE"
+
+[ -z "$NEW" ] && exit 1
+[ ! -f "$NEW" ] && exit 1
+
+
+# =========================================================
+# DETECT LIVE / STATIC
+# =========================================================
+
+is_live() {
+    case "$1" in
+        *.mp4|*.webm|*.mkv)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+
+# =========================================================
+# READ OLD MODE & DETECT NEW MODE
+# =========================================================
+
+OLD_MODE="static"
+
+if [ -f "$MODE_FILE" ]; then
+    OLD_MODE=$(cat "$MODE_FILE")
+fi
+
+if is_live "$NEW"; then
+    NEW_MODE="live"
+else
+    NEW_MODE="static"
+fi
+
+
+echo
+echo "======================================"
+echo "Wallpaper swap"
+echo "Old mode : $OLD_MODE"
+echo "New mode : $NEW_MODE"
+echo "New file : $NEW"
+echo "======================================"
+echo
+
+
+# =========================================================
+# ENSURE AWWW DAEMON
+# =========================================================
+
+ensure_awww() {
+    if pgrep -x awww-daemon >/dev/null 2>&1; then
+        return 0
+    fi
+
+    echo "Starting awww-daemon..."
+    ( awww-daemon --layer background >/tmp/awww-daemon.log 2>&1 ) &
+
+    for i in $(seq 1 80); do
+        if pgrep -x awww-daemon >/dev/null 2>&1; then
+            sleep 0.05
+            return 0
+        fi
+        sleep 0.025
+    done
+    return 1
+}
+
+
+# =========================================================
+# PREPARE PALETTE IMAGE
+# =========================================================
+
+PALETTE=""
+
+if [ "$NEW_MODE" = "live" ]; then
+    echo "Extracting frame for palette calculation..."
+    rm -f "$NEW_FRAME"
+    ffmpeg \
+        -hide_banner \
+        -loglevel error \
+        -y \
+        -ss 0 \
+        -i "$NEW" \
+        -frames:v 1 \
+        -q:v 2 \
+        "$NEW_FRAME"
+
+    if [ -s "$NEW_FRAME" ]; then
+        PALETTE="$NEW_FRAME"
+    else
+        PALETTE="$NEW"
+    fi
+else
+    PALETTE="$NEW"
+fi
+
+
+# =========================================================
+# TRANSITION SELECTOR (FOR STATIC WALLPAPERS)
+# =========================================================
+
+TRANSITION_INDEX_FILE="$CACHE/wallpaper-transition-index"
+
+TRANSITIONS=(
+    "--transition-type grow --transition-pos center --transition-duration $TRANSITION_DURATION --transition-fps $TRANSITION_FPS"
+    "--transition-type wave --transition-angle 135 --transition-wave 25,25 --transition-duration $TRANSITION_DURATION --transition-fps $TRANSITION_FPS"
+    "--transition-type left --transition-duration $TRANSITION_DURATION --transition-fps $TRANSITION_FPS"
+    "--transition-type outer --transition-pos center --transition-duration $TRANSITION_DURATION --transition-fps $TRANSITION_FPS"
+    "--transition-type grow --transition-pos top-right --transition-duration $TRANSITION_DURATION --transition-fps $TRANSITION_FPS"
+    "--transition-type grow --transition-pos bottom-left --transition-duration $TRANSITION_DURATION --transition-fps $TRANSITION_FPS"
+    "--transition-type fade --transition-bezier .54,0,.34,.99 --transition-duration $TRANSITION_DURATION --transition-fps $TRANSITION_FPS"
+)
+
+TOTAL_TRANSITIONS=${#TRANSITIONS[@]}
+
+TRANS_IDX=0
+if [ -f "$TRANSITION_INDEX_FILE" ]; then
+    TRANS_IDX=$(cat "$TRANSITION_INDEX_FILE" 2>/dev/null || echo 0)
+    if ! [[ "$TRANS_IDX" =~ ^[0-9]+$ ]]; then
+        TRANS_IDX=0
+    fi
+fi
+
+CURRENT_TRANS_ARGS="${TRANSITIONS[$(( TRANS_IDX % TOTAL_TRANSITIONS ))]}"
+NEXT_TRANS_IDX=$(( (TRANS_IDX + 1) % TOTAL_TRANSITIONS ))
+echo "$NEXT_TRANS_IDX" > "$TRANSITION_INDEX_FILE"
+
+
+# =========================================================
+# MODE SPECIFIC SWAP LOGIC
+# =========================================================
+
+if [ "$NEW_MODE" = "static" ]; then
+
+    echo "Mode: STATIC"
+
+    # Stop mpvpaper if running so awww static wallpaper is visible
+    pkill -9 mpvpaper 2>/dev/null || true
+    rm -f "$SOCKET"
+
+    # Ensure awww and apply smooth transition
+    ensure_awww
+    echo "Applying awww transition #$TRANS_IDX: $CURRENT_TRANS_ARGS"
+    eval "awww img \"\$NEW\" $CURRENT_TRANS_ARGS >/dev/null 2>&1" || awww img "$NEW" --transition-type random >/dev/null 2>&1
+
+else
+
+    echo "Mode: LIVE"
+
+    if [ "$OLD_MODE" = "live" ] && pgrep -x mpvpaper >/dev/null 2>&1 && [ -S "$SOCKET" ]; then
+        echo "Live → Live: Instant IPC loadfile replace (instant swap, no delay, no restart)..."
+        printf '{ "command": ["loadfile", "%s", "replace"] }\n' "$NEW" \
+            | socat - "$SOCKET" >/tmp/mpvpaper-switch.log 2>&1
+    else
+        echo "Static → Live or mpvpaper missing: Starting mpvpaper daemon..."
+        rm -f "$SOCKET"
+        ( mpvpaper \
+            -f \
+            -o "--loop-file=inf --no-audio --hwdec=auto-safe --panscan=1.0 --input-ipc-server=$SOCKET" \
+            "*" \
+            "$NEW" \
+            >/tmp/mpvpaper.log 2>&1 ) &
+
+        for i in $(seq 1 40); do
+            if [ -S "$SOCKET" ]; then break; fi
+            sleep 0.05
+        done
+    fi
+
+fi
+
+
+# =========================================================
+# UPDATE STATE
+# =========================================================
+
+echo "$NEW" > "$CURRENT"
+echo "$NEW_MODE" > "$MODE_FILE"
+ln -sfn "$NEW" "$CAELESTIA_STATE/current"
+
+
+# =========================================================
+# UPDATE CAELESTIA PALETTE
+# =========================================================
+
+if [ -n "$PALETTE" ] && [ -f "$PALETTE" ]; then
+    echo "Updating Caelestia palette..."
+    (
+        caelestia wallpaper -f "$PALETTE" >/tmp/caelestia-wallpaper.log 2>&1
+    ) &
+fi
+
+echo
+echo "Wallpaper swap complete."
+echo

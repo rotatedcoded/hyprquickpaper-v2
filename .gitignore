@@ -1,0 +1,13 @@
+# Quickshell runtime cache
+*.qslog
+.cache/
+
+# Temporary & backup files
+*.bak
+*.backup
+*.tmp
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
